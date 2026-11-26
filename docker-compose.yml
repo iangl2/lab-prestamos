@@ -1,0 +1,129 @@
+# =============================================================================
+# docker-compose.yml — Laboratorio de préstamos de equipos
+# Exactamente dos servicios: `db` (PostgreSQL) y `web` (Next.js).
+# =============================================================================
+
+# Nombre fijo del proyecto: así los recursos (red y volumen) llevan siempre el
+# prefijo "lab-prestamos_" sin importar cómo se llame la carpeta en cada equipo.
+name: lab-prestamos
+
+services:
+  # ---------------------------------------------------------------------------
+  # Base de datos PostgreSQL
+  # ---------------------------------------------------------------------------
+  db:
+    # Versión fija de PostgreSQL (nunca `latest`): todos los equipos usan
+    # exactamente la misma versión del motor.
+    image: postgres:16-alpine
+
+    # Se reinicia solo si el proceso cae o si se reinicia Docker, salvo que
+    # lo detengamos manualmente con `docker compose stop`.
+    restart: unless-stopped
+
+    # Las credenciales NO están escritas aquí: se leen del archivo `.env`.
+    # La sintaxis `${VAR:?mensaje}` hace que Compose falle con un mensaje claro
+    # si olvidaste crear el `.env` (cp .env.example .env).
+    # IMPORTANTE: PostgreSQL solo aplica estas variables la PRIMERA vez que
+    # inicializa un volumen vacío. Cambiarlas después no modifica una BD ya creada.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Define POSTGRES_USER en el archivo .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en el archivo .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Define POSTGRES_DB en el archivo .env}
+
+    volumes:
+      # Volumen NOMBRADO: los datos viven fuera del ciclo de vida del contenedor.
+      # Se puede borrar y recrear el contenedor `db` sin perder la información.
+      - pgdata:/var/lib/postgresql/data
+
+      # Script de esquema. Todo .sql dentro de /docker-entrypoint-initdb.d/ se
+      # ejecuta automáticamente, pero SOLO cuando el directorio de datos está
+      # vacío (primer arranque con un volumen nuevo). Si el volumen ya existe,
+      # PostgreSQL ignora este script. Se monta como solo lectura (:ro).
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+    # Red interna propia: `web` alcanzará a este servicio por el nombre `db`.
+    networks:
+      - lab-network
+
+    # El puerto de PostgreSQL NO se publica al host: solo es accesible dentro
+    # de `lab-network`. Esto reduce la superficie de ataque.
+    # Para DEPURAR con un cliente local (DBeaver, psql, etc.) descomenta:
+    #   ports:
+    #     - "127.0.0.1:5432:5432"
+    # Con `127.0.0.1` solo tu propio equipo podrá conectarse (no la red local).
+    # Si ya tienes un PostgreSQL local en el 5432, usa "127.0.0.1:5433:5432".
+    # Alternativa sin publicar nada:
+    #   docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+
+    # Comprueba que PostgreSQL ya acepta conexiones. `web` esperará a que este
+    # chequeo pase (ver `depends_on` más abajo).
+    # - `$$` evita que Compose interpole la variable: la expande el shell DENTRO
+    #   del contenedor, usando sus propias variables de entorno.
+    # - `-h 127.0.0.1` fuerza conexión TCP. Durante la inicialización, el servidor
+    #   temporal solo escucha en socket Unix; sin este flag el chequeo daría "listo"
+    #   demasiado pronto, antes de que termine init.sql y se reinicie el servidor.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Aplicación web Next.js
+  # ---------------------------------------------------------------------------
+  web:
+    # Se construye con el Dockerfile multi-etapa del proyecto.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Etiqueta explícita para la imagen construida (evita `latest`).
+    image: lab-prestamos-web:1.0.0
+
+    restart: unless-stopped
+
+    # `web` no arranca hasta que `db` esté "healthy" (acepta conexiones).
+    # Sin esto, la app podría iniciar antes que la BD y fallar al conectarse.
+    depends_on:
+      db:
+        condition: service_healthy
+
+    # Cadena de conexión construida con interpolación desde el `.env`.
+    # Host = `db` (nombre del servicio, resuelto por el DNS interno de Docker).
+    # NUNCA `localhost`: dentro del contenedor `web`, localhost es el propio `web`.
+    # Si la contraseña contiene caracteres especiales (@ : / # ?), debe ir
+    # codificada como URL (por ejemplo, @ → %40).
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+
+    # ÚNICO puerto publicado al host: http://localhost:3000
+    # Formato "puerto_host:puerto_contenedor".
+    ports:
+      - "3000:3000"
+
+    networks:
+      - lab-network
+
+    # Comprueba que la app responde y que alcanza la base de datos.
+    # Usa `wget` (incluido en Alpine/BusyBox) contra el endpoint /api/health.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+# -----------------------------------------------------------------------------
+# Red bridge propia: aísla ambos servicios y habilita la resolución de nombres
+# por DNS (web → db). Su nombre real en Docker será `lab-prestamos_lab-network`.
+# -----------------------------------------------------------------------------
+networks:
+  lab-network:
+    driver: bridge
+
+# -----------------------------------------------------------------------------
+# Volumen nombrado para persistir los datos de PostgreSQL. Su nombre real será
+# `lab-prestamos_pgdata`. `docker compose down` lo conserva; `down -v` lo borra.
+# -----------------------------------------------------------------------------
+volumes:
+  pgdata:
